@@ -207,7 +207,6 @@ async function flushStaleAnalyserData() {
     if (!analyser || !audioCtx) return;
     const prevSmoothing = analyser.smoothingTimeConstant;
     analyser.smoothingTimeConstant = 0;
-    // 再開直後の古い平滑化バッファを2フレーム分読み捨てて最新データへ同期
     analyser.getByteFrequencyData(dataArray);
     analyser.getByteTimeDomainData(timeDataArray);
     await new Promise(resolve => requestAnimationFrame(resolve));
@@ -313,7 +312,7 @@ function drawSpectrum() {
 function drawOscilloscope() {
     timeMs = parseInt(timeSlider.value, 10);
     document.getElementById('timeVal').innerText = timeMs;
-    const samplesInView = Math.max(1, Math.min(analyser.fftSize, Math.floor((timeMs / 1000) * audioCtx.sampleRate)));
+    const samplesInView = Math.max(2, Math.min(analyser.fftSize, Math.floor((timeMs / 1000) * audioCtx.sampleRate)));
 
     const maxOffset = Math.max(0, analyser.fftSize - samplesInView);
     timeOffsetSamples = Math.max(0, Math.min(maxOffset, timeOffsetSamples));
@@ -322,24 +321,64 @@ function drawOscilloscope() {
     leftLabel.innerText = `-${Math.round(offsetMs + timeMs)} ms`;
     rightLabel.innerText = `-${Math.round(offsetMs)} ms`;
 
-    ctx.beginPath();
-    ctx.strokeStyle = '#ff00ff';
-    ctx.lineWidth = 3 * (window.devicePixelRatio || 1);
-    const sliceWidth = canvas.width / samplesInView;
+    const dpr = window.devicePixelRatio || 1;
     const startIdx = Math.max(0, Math.floor(analyser.fftSize - timeOffsetSamples - samplesInView));
+    const endIdx = Math.min(analyser.fftSize - 1, startIdx + samplesInView - 1);
+    const actualCount = Math.max(2, endIdx - startIdx + 1);
 
-    for (let i = 0; i < samplesInView; i++) {
-        const idx = Math.min(analyser.fftSize - 1, startIdx + i);
-        const v = (timeDataArray[idx] - 128) / 128.0;
-        const x = i * sliceWidth;
-        const y = (canvas.height / 2) - (v * vScale * canvas.height / 2);
-        if (i === 0) ctx.moveTo(x, y);
-        else ctx.lineTo(x, y);
+    // サンプル数が画面ピクセル幅よりはるかに多い場合、区間ごとの最大・最小（エンベロープ）で描画すると波形が潰れない
+    const step = Math.max(1, Math.floor(actualCount / Math.max(1, canvas.width)));
+
+    ctx.save();
+    ctx.lineJoin = 'round';
+    ctx.lineCap = 'round';
+    ctx.strokeStyle = '#ff00ff';
+    ctx.lineWidth = 2.2 * dpr;
+    ctx.beginPath();
+
+    let firstPoint = true;
+    for (let i = 0; i < actualCount; i += step) {
+        const blockEnd = Math.min(actualCount, i + step);
+        let minVal = 128;
+        let maxVal = 128;
+        for (let j = i; j < blockEnd; j++) {
+            const sample = timeDataArray[startIdx + j];
+            if (sample < minVal) minVal = sample;
+            if (sample > maxVal) maxVal = sample;
+        }
+
+        const x = ((i + (blockEnd - i) * 0.5) / (actualCount - 1)) * canvas.width;
+        const normMin = Math.max(-1.0, Math.min(1.0, ((minVal - 128) / 128.0) * vScale));
+        const normMax = Math.max(-1.0, Math.min(1.0, ((maxVal - 128) / 128.0) * vScale));
+        const yMax = (canvas.height / 2) - (normMax * (canvas.height * 0.45));
+        const yMin = (canvas.height / 2) - (normMin * (canvas.height * 0.45));
+
+        if (step === 1) {
+            if (firstPoint) {
+                ctx.moveTo(x, yMax);
+                firstPoint = false;
+            } else {
+                ctx.lineTo(x, yMax);
+            }
+        } else {
+            if (firstPoint) {
+                ctx.moveTo(x, yMax);
+                firstPoint = false;
+            } else {
+                ctx.lineTo(x, yMax);
+            }
+            if (Math.abs(yMin - yMax) > 0.5 * dpr) {
+                ctx.lineTo(x, yMin);
+            }
+        }
     }
     ctx.stroke();
+    ctx.restore();
 
+    // センターライン
     ctx.setLineDash([5, 5]);
     ctx.strokeStyle = '#444';
+    ctx.lineWidth = 1 * dpr;
     ctx.beginPath();
     ctx.moveTo(0, canvas.height / 2);
     ctx.lineTo(canvas.width, canvas.height / 2);
