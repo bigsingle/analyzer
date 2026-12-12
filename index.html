@@ -99,9 +99,13 @@
 const DEFAULT_SMOOTHING = 0.5;
 const LONG_PRESS_MS = 400;
 const MOVE_CANCEL_PX = 8;
+const SPECTRUM_DEFAULT_VSCALE = 1.0;
+const OSCILLO_DEFAULT_VSCALE = 10.0;
+const MIN_VSCALE = 0.1;
+const MAX_VSCALE = 100.0;
 
 let audioCtx, analyser, mediaStream, dataArray, floatTimeDataArray, byteTimeDataArray, animationId = null;
-let minFreq = 0, spanFreq = 500, timeMs = 20, vScale = 1.0;
+let minFreq = 0, spanFreq = 500, timeMs = 20, vScale = SPECTRUM_DEFAULT_VSCALE;
 let timeOffsetSamples = 0; 
 let isOscilloscope = false;
 let isPaused = false;
@@ -123,13 +127,18 @@ const vScaleText = document.getElementById('verticalScaleText');
 const leftLabel = document.getElementById('leftLabel');
 const rightLabel = document.getElementById('rightLabel');
 
+function updateVScaleDisplay() {
+    vScaleText.innerText = `縦軸拡大率: ${vScale.toFixed(1)}x`;
+}
+updateVScaleDisplay();
+
 function isInsideVisualizer(target) {
     return target === canvas || target === canvasContainer || (canvasContainer && canvasContainer.contains(target));
 }
 
 function clearVisualizerSelection() {
     const sel = window.getSelection ? window.getSelection() : null;
-    if (!sel || sel.rangeCount === 0) return;
+    if (!sel || sel.rangeCount > 0) return;
     const anchorNode = sel.anchorNode;
     const focusNode = sel.focusNode;
     const anchorEl = anchorNode ? (anchorNode.nodeType === 1 ? anchorNode : anchorNode.parentElement) : null;
@@ -244,9 +253,9 @@ canvas.addEventListener('pointermove', (e) => {
         clearLongPress();
         const currentY = getAverageY();
         const deltaY = lastY - currentY;
-        vScale *= Math.pow(1.005, deltaY);
-        vScale = Math.max(0.1, Math.min(20, vScale));
-        vScaleText.innerText = `縦軸拡大率: ${vScale.toFixed(1)}x`;
+        vScale *= Math.pow(1.012, deltaY);
+        vScale = Math.max(MIN_VSCALE, Math.min(MAX_VSCALE, vScale));
+        updateVScaleDisplay();
         if (isPaused) renderOnce();
     }
     updatePivot();
@@ -573,6 +582,8 @@ function drawOscilloscope() {
 modeBtn.onclick = () => {
     clearLongPress();
     isOscilloscope = !isOscilloscope;
+    vScale = isOscilloscope ? OSCILLO_DEFAULT_VSCALE : SPECTRUM_DEFAULT_VSCALE;
+    updateVScaleDisplay();
     document.getElementById('spectrumSliderBox').style.display = isOscilloscope ? "none" : "flex";
     document.getElementById('oscilloSliderBox').style.display = isOscilloscope ? "flex" : "none";
     modeLabel.innerText = isOscilloscope ? "波形表示 (Time Domain)" : "周波数表示 (FFT)";
