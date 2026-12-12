@@ -71,6 +71,7 @@
     </div>
 
 <script>
+const DEFAULT_SMOOTHING = 0.5;
 let audioCtx, analyser, mediaStream, dataArray, timeDataArray, animationId = null;
 let minFreq = 0, spanFreq = 500, timeMs = 20, vScale = 1.0;
 let timeOffsetSamples = 0; 
@@ -91,11 +92,14 @@ function resize() {
     const dpr = window.devicePixelRatio || 1;
     canvas.width = Math.max(1, Math.floor(canvas.clientWidth * dpr));
     canvas.height = Math.max(1, Math.floor(canvas.clientHeight * dpr));
+    if (analyser && dataArray && timeDataArray) {
+        renderOnce();
+    }
 }
 window.addEventListener('resize', resize);
 resize();
 
-// --- タッチ操作制御 (統一版) ---
+// --- タッチ操作制御（一時停止中も動作） ---
 let activePointers = new Map();
 let lastX = 0, lastY = 0;
 
@@ -106,7 +110,7 @@ canvas.addEventListener('pointerdown', (e) => {
 });
 
 canvas.addEventListener('pointermove', (e) => {
-    if (!activePointers.has(e.pointerId) || !audioCtx) return;
+    if (!activePointers.has(e.pointerId) || !audioCtx || !analyser) return;
     activePointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
 
     if (activePointers.size === 1) {
@@ -122,12 +126,14 @@ canvas.addEventListener('pointermove', (e) => {
             const maxOffset = Math.max(0, analyser.fftSize - samplesInView);
             timeOffsetSamples = Math.max(0, Math.min(maxOffset, timeOffsetSamples));
         }
+        if (isPaused) renderOnce();
     } else if (activePointers.size === 2) {
         const currentY = getAverageY();
         const deltaY = lastY - currentY;
         vScale *= Math.pow(1.005, deltaY);
         vScale = Math.max(0.1, Math.min(20, vScale));
         vScaleText.innerText = `縦軸拡大率: ${vScale.toFixed(1)}x`;
+        if (isPaused) renderOnce();
     }
     updatePivot();
 });
@@ -152,6 +158,18 @@ function releasePointer(e) {
 canvas.addEventListener('pointerup', releasePointer);
 canvas.addEventListener('pointercancel', releasePointer);
 
+spanSlider.addEventListener('input', () => {
+    spanFreq = parseInt(spanSlider.value, 10);
+    document.getElementById('spanVal').innerText = spanFreq;
+    if (isPaused && audioCtx && analyser) renderOnce();
+});
+
+timeSlider.addEventListener('input', () => {
+    timeMs = parseInt(timeSlider.value, 10);
+    document.getElementById('timeVal').innerText = timeMs;
+    if (isPaused && audioCtx && analyser) renderOnce();
+});
+
 function startLoop() {
     if (animationId !== null) return;
     isPaused = false;
@@ -164,6 +182,38 @@ function stopLoop() {
         cancelAnimationFrame(animationId);
         animationId = null;
     }
+}
+
+function renderFrame(captureNewData) {
+    ctx.fillStyle = '#000';
+    ctx.fillRect(0, 0, canvas.width, canvas.height);
+
+    if (!audioCtx || !analyser) return;
+
+    if (!isOscilloscope) {
+        if (captureNewData) analyser.getByteFrequencyData(dataArray);
+        drawSpectrum();
+    } else {
+        if (captureNewData) analyser.getByteTimeDomainData(timeDataArray);
+        drawOscilloscope();
+    }
+}
+
+function renderOnce() {
+    renderFrame(false);
+}
+
+async function flushStaleAnalyserData() {
+    if (!analyser || !audioCtx) return;
+    const prevSmoothing = analyser.smoothingTimeConstant;
+    analyser.smoothingTimeConstant = 0;
+    // 再開直後の古い平滑化バッファを2フレーム分読み捨てて最新データへ同期
+    analyser.getByteFrequencyData(dataArray);
+    analyser.getByteTimeDomainData(timeDataArray);
+    await new Promise(resolve => requestAnimationFrame(resolve));
+    analyser.getByteFrequencyData(dataArray);
+    analyser.getByteTimeDomainData(timeDataArray);
+    analyser.smoothingTimeConstant = prevSmoothing;
 }
 
 async function init() {
@@ -185,11 +235,12 @@ async function init() {
         const source = audioCtx.createMediaStreamSource(mediaStream);
         analyser = audioCtx.createAnalyser();
         analyser.fftSize = 32768;
-        analyser.smoothingTimeConstant = 0.5;
+        analyser.smoothingTimeConstant = DEFAULT_SMOOTHING;
         source.connect(analyser);
         dataArray = new Uint8Array(analyser.frequencyBinCount);
         timeDataArray = new Uint8Array(analyser.fftSize);
     }
+    await flushStaleAnalyserData();
     startLoop();
 }
 
@@ -199,19 +250,7 @@ function draw() {
         return;
     }
     animationId = requestAnimationFrame(draw);
-
-    ctx.fillStyle = '#000';
-    ctx.fillRect(0, 0, canvas.width, canvas.height);
-
-    if (!audioCtx || !analyser) return;
-
-    if (!isOscilloscope) {
-        analyser.getByteFrequencyData(dataArray);
-        drawSpectrum();
-    } else {
-        analyser.getByteTimeDomainData(timeDataArray);
-        drawOscilloscope();
-    }
+    renderFrame(true);
 }
 
 function drawSpectrum() {
@@ -314,6 +353,9 @@ modeBtn.onclick = () => {
     document.getElementById('oscilloSliderBox').style.display = isOscilloscope ? "flex" : "none";
     modeLabel.innerText = isOscilloscope ? "波形表示 (Time Domain)" : "周波数表示 (FFT)";
     modeLabel.style.borderColor = isOscilloscope ? "#ff00ff" : "#00ffcc";
+    if (isPaused && audioCtx && analyser) {
+        renderOnce();
+    }
 };
 
 toggleBtn.onclick = async () => {
@@ -332,6 +374,7 @@ toggleBtn.onclick = async () => {
         if (audioCtx.state === 'suspended') {
             await audioCtx.resume();
         }
+        await flushStaleAnalyserData();
         startLoop();
         toggleBtn.innerText = "一時停止";
         toggleBtn.classList.add('active');
