@@ -6,13 +6,16 @@
     <title>Spectrum Analyzer</title>
     <style>
         :root { --accent: #00ffcc; --sub-accent: #ff00ff; --probe: #ffdd00; }
-        html, body {
-            -webkit-user-select: none;
-            user-select: none;
-            -webkit-touch-callout: none;
-            -webkit-tap-highlight-color: transparent;
+        body {
+            background: #1a1a1a;
+            color: #fff;
+            font-family: sans-serif;
+            margin: 0;
+            display: flex;
+            flex-direction: column;
+            align-items: center;
+            overflow-x: hidden;
         }
-        body { background: #1a1a1a; color: #fff; font-family: sans-serif; margin: 0; display: flex; flex-direction: column; align-items: center; overflow: hidden; touch-action: none; }
         .header { margin: 10px; text-align: center; }
         h1 { font-size: 1.4rem; margin: 5px 0; color: var(--accent); }
         #modeLabel { color: #fff; font-weight: bold; font-size: 1.0rem; background: #444; padding: 2px 12px; border-radius: 20px; border: 1px solid var(--accent); }
@@ -24,14 +27,20 @@
             -webkit-user-select: none;
             user-select: none;
             -webkit-touch-callout: none;
+            -webkit-tap-highlight-color: transparent;
         }
         canvas { 
-            width: 100%; height: 100%; background: #000; 
-            border: 2px solid #333; border-radius: 8px; cursor: crosshair;
+            width: 100%;
+            height: 100%;
+            background: #000; 
+            border: 2px solid #333;
+            border-radius: 8px;
+            cursor: crosshair;
             touch-action: none;
             -webkit-user-select: none;
             user-select: none;
             -webkit-touch-callout: none;
+            -webkit-tap-highlight-color: transparent;
         }
         .axis-label { position: absolute; bottom: 5px; font-size: 0.8rem; color: #aaa; background: rgba(0,0,0,0.6); padding: 2px 5px; pointer-events: none; }
         #leftLabel { left: 10px; }
@@ -39,13 +48,13 @@
 
         .controls { width: 92%; background: #2a2a2a; padding: 12px; border-radius: 12px; margin-top: 8px; display: grid; grid-template-columns: 1fr 1.5fr; gap: 10px; }
         .btn-group { display: flex; flex-direction: column; gap: 8px; }
-        button { padding: 10px 5px; font-size: 0.85rem; font-weight: bold; background: var(--accent); border: none; border-radius: 8px; cursor: pointer; color: #000; }
+        button { padding: 10px 5px; font-size: 0.85rem; font-weight: bold; background: var(--accent); border: none; border-radius: 8px; cursor: pointer; color: #000; touch-action: manipulation; }
         button.active { background: #ff4444; color: #fff; }
         #modeBtn { background: var(--sub-accent); color: #fff; }
 
         .slider-area { display: flex; flex-direction: column; gap: 8px; background: #333; padding: 8px; border-radius: 8px; }
         .slider-box { display: flex; flex-direction: column; gap: 2px; }
-        input[type=range] { width: 100%; cursor: pointer; }
+        input[type=range] { width: 100%; cursor: pointer; touch-action: manipulation; }
         .help-text { font-size: 0.7rem; color: #aaa; grid-column: span 2; text-align: center; margin-top: 5px; line-height: 1.4; }
         .stat-label { font-size: 0.75rem; color: var(--accent); }
     </style>
@@ -65,8 +74,8 @@
 
     <div class="controls">
         <div class="btn-group">
-            <button id="toggleBtn">開始</button>
-            <button id="modeBtn">表示切替</button>
+            <button id="toggleBtn" type="button">開始</button>
+            <button id="modeBtn" type="button">表示切替</button>
         </div>
         
         <div class="slider-area">
@@ -104,6 +113,7 @@ let pressStartX = 0, pressStartY = 0;
 let probeClientX = null;
 
 const canvas = document.getElementById('visualizer');
+const canvasContainer = document.querySelector('.canvas-container');
 const ctx = canvas.getContext('2d');
 const toggleBtn = document.getElementById('toggleBtn');
 const modeBtn = document.getElementById('modeBtn');
@@ -113,15 +123,24 @@ const vScaleText = document.getElementById('verticalScaleText');
 const leftLabel = document.getElementById('leftLabel');
 const rightLabel = document.getElementById('rightLabel');
 
-function clearBrowserSelection() {
+function isInsideVisualizer(target) {
+    return target === canvas || target === canvasContainer || (canvasContainer && canvasContainer.contains(target));
+}
+
+function clearVisualizerSelection() {
     const sel = window.getSelection ? window.getSelection() : null;
-    if (sel && sel.rangeCount > 0) {
+    if (!sel || sel.rangeCount === 0) return;
+    const anchorNode = sel.anchorNode;
+    const focusNode = sel.focusNode;
+    const anchorEl = anchorNode ? (anchorNode.nodeType === 1 ? anchorNode : anchorNode.parentElement) : null;
+    const focusEl = focusNode ? (focusNode.nodeType === 1 ? focusNode : focusNode.parentElement) : null;
+    if (isInsideVisualizer(anchorEl) || isInsideVisualizer(focusEl)) {
         sel.removeAllRanges();
     }
 }
 
 document.addEventListener('selectstart', (e) => {
-    if (e.target === canvas || canvas.contains(e.target) || e.target.closest('.canvas-container')) {
+    if (isInsideVisualizer(e.target)) {
         e.preventDefault();
     }
 });
@@ -162,6 +181,429 @@ function scheduleLongPress(clientX, clientY) {
     longPressTimer = setTimeout(() => {
         longPressTimer = null;
         if (!isOscilloscope && activePointers.size === 1) {
-            clearBrowserSelection();
+            clearVisualizerSelection();
             isLongPressActive = true;
             probeClientX = pressStartX;
+            if (isPaused && analyser) {
+                renderOnce();
+            }
+        }
+    }, LONG_PRESS_MS);
+}
+
+// --- タッチ操作制御（一時停止中も動作） ---
+let activePointers = new Map();
+let lastX = 0, lastY = 0;
+
+canvas.addEventListener('pointerdown', (e) => {
+    clearVisualizerSelection();
+    canvas.setPointerCapture(e.pointerId);
+    activePointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
+    updatePivot();
+
+    if (activePointers.size === 1) {
+        scheduleLongPress(e.clientX, e.clientY);
+    } else {
+        clearLongPress();
+    }
+});
+
+canvas.addEventListener('pointermove', (e) => {
+    if (!activePointers.has(e.pointerId) || !audioCtx || !analyser) return;
+    activePointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
+
+    if (activePointers.size === 1) {
+        const dist = Math.hypot(e.clientX - pressStartX, e.clientY - pressStartY);
+        if (!isLongPressActive && dist > MOVE_CANCEL_PX) {
+            if (longPressTimer !== null) {
+                clearTimeout(longPressTimer);
+                longPressTimer = null;
+            }
+        }
+
+        if (!isOscilloscope && isLongPressActive) {
+            clearVisualizerSelection();
+            probeClientX = e.clientX;
+            if (isPaused) renderOnce();
+        } else {
+            const deltaX = e.clientX - lastX;
+            if (!isOscilloscope) {
+                minFreq -= (deltaX * (spanFreq / Math.max(1, canvas.clientWidth)));
+                const nyquist = audioCtx.sampleRate / 2;
+                minFreq = Math.max(0, Math.min(Math.max(0, nyquist - spanFreq), minFreq));
+            } else {
+                const samplesInView = (timeMs / 1000) * audioCtx.sampleRate;
+                const samplesPerPixel = samplesInView / Math.max(1, canvas.clientWidth);
+                timeOffsetSamples += (deltaX * samplesPerPixel);
+                const maxOffset = Math.max(0, analyser.fftSize - samplesInView);
+                timeOffsetSamples = Math.max(0, Math.min(maxOffset, timeOffsetSamples));
+            }
+            if (isPaused) renderOnce();
+        }
+    } else if (activePointers.size === 2) {
+        clearLongPress();
+        const currentY = getAverageY();
+        const deltaY = lastY - currentY;
+        vScale *= Math.pow(1.005, deltaY);
+        vScale = Math.max(0.1, Math.min(20, vScale));
+        vScaleText.innerText = `縦軸拡大率: ${vScale.toFixed(1)}x`;
+        if (isPaused) renderOnce();
+    }
+    updatePivot();
+});
+
+function updatePivot() {
+    if (activePointers.size === 1) {
+        const p = activePointers.values().next().value;
+        lastX = p.x; lastY = p.y;
+    } else if (activePointers.size === 2) {
+        lastY = getAverageY();
+    }
+}
+function getAverageY() {
+    let sum = 0;
+    activePointers.forEach(p => sum += p.y);
+    return activePointers.size > 0 ? sum / activePointers.size : 0;
+}
+function releasePointer(e) {
+    activePointers.delete(e.pointerId);
+    if (activePointers.size === 0) {
+        clearLongPress();
+    } else {
+        if (isLongPressActive) clearLongPress();
+        updatePivot();
+    }
+}
+canvas.addEventListener('pointerup', releasePointer);
+canvas.addEventListener('pointercancel', releasePointer);
+
+spanSlider.addEventListener('input', () => {
+    spanFreq = parseInt(spanSlider.value, 10);
+    document.getElementById('spanVal').innerText = spanFreq;
+    if (isPaused && audioCtx && analyser) renderOnce();
+});
+
+timeSlider.addEventListener('input', () => {
+    timeMs = parseInt(timeSlider.value, 10);
+    document.getElementById('timeVal').innerText = timeMs;
+    if (isPaused && audioCtx && analyser) renderOnce();
+});
+
+function startLoop() {
+    if (animationId !== null) return;
+    isPaused = false;
+    animationId = requestAnimationFrame(draw);
+}
+
+function stopLoop() {
+    isPaused = true;
+    if (animationId !== null) {
+        cancelAnimationFrame(animationId);
+        animationId = null;
+    }
+}
+
+function captureTimeDomain() {
+    if (!analyser) return;
+    if (typeof analyser.getFloatTimeDomainData === 'function' && floatTimeDataArray) {
+        analyser.getFloatTimeDomainData(floatTimeDataArray);
+    } else if (byteTimeDataArray) {
+        analyser.getByteTimeDomainData(byteTimeDataArray);
+    }
+}
+
+function getSampleAt(index) {
+    if (floatTimeDataArray && typeof analyser.getFloatTimeDomainData === 'function') {
+        return floatTimeDataArray[index] ?? 0;
+    }
+    const b = byteTimeDataArray ? byteTimeDataArray[index] : 128;
+    return ((b ?? 128) - 128) / 128.0;
+}
+
+function renderFrame(captureNewData) {
+    ctx.fillStyle = '#000';
+    ctx.fillRect(0, 0, canvas.width, canvas.height);
+
+    if (!audioCtx || !analyser) return;
+
+    if (!isOscilloscope) {
+        if (captureNewData) analyser.getByteFrequencyData(dataArray);
+        drawSpectrum();
+    } else {
+        if (captureNewData) captureTimeDomain();
+        drawOscilloscope();
+    }
+}
+
+function renderOnce() {
+    renderFrame(false);
+}
+
+async function flushStaleAnalyserData() {
+    if (!analyser || !audioCtx) return;
+    const prevSmoothing = analyser.smoothingTimeConstant;
+    analyser.smoothingTimeConstant = 0;
+    analyser.getByteFrequencyData(dataArray);
+    captureTimeDomain();
+    await new Promise(resolve => requestAnimationFrame(resolve));
+    analyser.getByteFrequencyData(dataArray);
+    captureTimeDomain();
+    analyser.smoothingTimeConstant = prevSmoothing;
+}
+
+async function init() {
+    const AudioContextClass = window.AudioContext || window.webkitAudioContext;
+    if (!audioCtx || audioCtx.state === 'closed') {
+        audioCtx = new AudioContextClass();
+    }
+    if (audioCtx.state === 'suspended') {
+        await audioCtx.resume();
+    }
+    if (!mediaStream) {
+        mediaStream = await navigator.mediaDevices.getUserMedia({
+            audio: {
+                echoCancellation: false,
+                noiseSuppression: false,
+                autoGainControl: false
+            }
+        });
+        const source = audioCtx.createMediaStreamSource(mediaStream);
+        analyser = audioCtx.createAnalyser();
+        analyser.fftSize = 32768;
+        analyser.smoothingTimeConstant = DEFAULT_SMOOTHING;
+        source.connect(analyser);
+        dataArray = new Uint8Array(analyser.frequencyBinCount);
+        floatTimeDataArray = new Float32Array(analyser.fftSize);
+        byteTimeDataArray = new Uint8Array(analyser.fftSize);
+    }
+    await flushStaleAnalyserData();
+    startLoop();
+}
+
+function draw() {
+    if (isPaused) {
+        animationId = null;
+        return;
+    }
+    animationId = requestAnimationFrame(draw);
+    renderFrame(true);
+}
+
+function drawLongPressProbe(maxFreq) {
+    if (!isLongPressActive || probeClientX === null) return;
+    const rect = canvas.getBoundingClientRect();
+    if (rect.width <= 0) return;
+
+    const dpr = window.devicePixelRatio || 1;
+    const relCssX = Math.max(0, Math.min(rect.width, probeClientX - rect.left));
+    const probeX = (relCssX / rect.width) * canvas.width;
+    const probeFreq = minFreq + (relCssX / rect.width) * spanFreq;
+    const clampedFreq = Math.max(minFreq, Math.min(maxFreq, probeFreq));
+
+    ctx.save();
+    ctx.strokeStyle = '#ffdd00';
+    ctx.lineWidth = 1.5 * dpr;
+    ctx.setLineDash([6 * dpr, 4 * dpr]);
+    ctx.beginPath();
+    ctx.moveTo(probeX, 0);
+    ctx.lineTo(probeX, canvas.height);
+    ctx.stroke();
+    ctx.setLineDash([]);
+
+    const labelText = `${Math.round(clampedFreq)} Hz`;
+    const fontSize = Math.round(13 * dpr);
+    ctx.font = `bold ${fontSize}px sans-serif`;
+    const textWidth = ctx.measureText(labelText).width;
+    const padX = 8 * dpr;
+    const boxW = textWidth + padX * 2;
+    const boxH = fontSize + 10 * dpr;
+    const boxX = Math.max(4 * dpr, Math.min(canvas.width - boxW - 4 * dpr, probeX - boxW / 2));
+    const boxY = 10 * dpr;
+
+    ctx.fillStyle = 'rgba(20, 20, 20, 0.9)';
+    ctx.strokeStyle = '#ffdd00';
+    ctx.lineWidth = 1.5 * dpr;
+    ctx.beginPath();
+    ctx.roundRect(boxX, boxY, boxW, boxH, 6 * dpr);
+    ctx.fill();
+    ctx.stroke();
+
+    ctx.fillStyle = '#ffdd00';
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.fillText(labelText, boxX + boxW / 2, boxY + boxH / 2 + 0.5 * dpr);
+    ctx.restore();
+}
+
+function drawSpectrum() {
+    spanFreq = parseInt(spanSlider.value, 10);
+    document.getElementById('spanVal').innerText = spanFreq;
+    const nyquist = audioCtx.sampleRate / 2;
+    minFreq = Math.max(0, Math.min(Math.max(0, nyquist - spanFreq), minFreq));
+    const maxFreq = minFreq + spanFreq;
+    leftLabel.innerText = `${Math.round(minFreq)} Hz`;
+    rightLabel.innerText = `${Math.round(maxFreq)} Hz`;
+
+    const binSize = audioCtx.sampleRate / analyser.fftSize;
+    const points = [];
+    ctx.beginPath();
+    ctx.strokeStyle = '#00ffcc';
+    ctx.lineWidth = 2.5 * (window.devicePixelRatio || 1);
+
+    for (let i = 0; i < dataArray.length; i++) {
+        const f = i * binSize;
+        if (f < minFreq) continue;
+        if (f > maxFreq) break;
+        const x = ((f - minFreq) / spanFreq) * canvas.width;
+        const y = canvas.height - Math.min((dataArray[i] / 255) * vScale, 1.0) * canvas.height;
+        if (points.length === 0) ctx.moveTo(x, y);
+        else ctx.lineTo(x, y);
+        points.push({ x, y, freq: f, val: dataArray[i] });
+    }
+    if (points.length > 0) {
+        ctx.stroke();
+    }
+
+    // ピーク検出（上位5つ）
+    let candidates = [];
+    for (let i = 2; i < points.length - 2; i++) {
+        if (points[i].val > 25 && points[i].val >= points[i - 1].val && points[i].val >= points[i + 1].val) {
+            candidates.push(points[i]);
+        }
+    }
+    let topPeaks = [];
+    candidates.sort((a, b) => b.val - a.val);
+    const minPeakDistPx = 40 * (window.devicePixelRatio || 1);
+    for (const cand of candidates) {
+        if (topPeaks.length >= 5) break;
+        if (!topPeaks.some(p => Math.abs(p.x - cand.x) < minPeakDistPx)) {
+            topPeaks.push(cand);
+        }
+    }
+    topPeaks.forEach(p => {
+        ctx.fillStyle = '#ff4444';
+        ctx.beginPath();
+        ctx.arc(p.x, p.y, 5 * (window.devicePixelRatio || 1), 0, Math.PI * 2);
+        ctx.fill();
+        ctx.fillStyle = '#fff';
+        ctx.font = `bold ${12 * (window.devicePixelRatio || 1)}px sans-serif`;
+        ctx.textAlign = 'center';
+        ctx.fillText(`${Math.round(p.freq)}Hz`, p.x, p.y - 15 * (window.devicePixelRatio || 1));
+    });
+
+    drawLongPressProbe(maxFreq);
+}
+
+function drawOscilloscope() {
+    timeMs = parseInt(timeSlider.value, 10);
+    document.getElementById('timeVal').innerText = timeMs;
+    const samplesInView = Math.max(2, Math.min(analyser.fftSize, Math.floor((timeMs / 1000) * audioCtx.sampleRate)));
+
+    const maxOffset = Math.max(0, analyser.fftSize - samplesInView);
+    timeOffsetSamples = Math.max(0, Math.min(maxOffset, timeOffsetSamples));
+
+    const offsetMs = (timeOffsetSamples / audioCtx.sampleRate) * 1000;
+    leftLabel.innerText = `-${Math.round(offsetMs + timeMs)} ms`;
+    rightLabel.innerText = `-${Math.round(offsetMs)} ms`;
+
+    const dpr = window.devicePixelRatio || 1;
+    const centerY = canvas.height / 2;
+    const halfAmpHeight = canvas.height * 0.45;
+    const startIdx = Math.max(0, Math.floor(analyser.fftSize - timeOffsetSamples - samplesInView));
+    const endIdx = Math.min(analyser.fftSize - 1, startIdx + samplesInView - 1);
+    const actualCount = Math.max(2, endIdx - startIdx + 1);
+
+    ctx.save();
+    ctx.strokeStyle = '#ff00ff';
+    ctx.lineJoin = 'round';
+    ctx.lineCap = 'round';
+
+    if (actualCount <= canvas.width * 1.5) {
+        ctx.lineWidth = 2.2 * dpr;
+        ctx.beginPath();
+        for (let i = 0; i < actualCount; i++) {
+            const sample = getSampleAt(startIdx + i);
+            const x = (i / (actualCount - 1)) * canvas.width;
+            const y = centerY - (sample * vScale * halfAmpHeight);
+            if (i === 0) ctx.moveTo(x, y);
+            else ctx.lineTo(x, y);
+        }
+        ctx.stroke();
+    } else {
+        const cols = Math.max(1, Math.floor(canvas.width));
+        ctx.lineWidth = Math.max(1, 1.2 * dpr);
+        ctx.beginPath();
+        for (let px = 0; px < cols; px++) {
+            const s0 = startIdx + Math.floor((px / cols) * actualCount);
+            const s1 = Math.min(endIdx + 1, startIdx + Math.floor(((px + 1) / cols) * actualCount));
+            let minS = Infinity;
+            let maxS = -Infinity;
+            if (s1 <= s0) {
+                const v = getSampleAt(Math.min(endIdx, s0));
+                minS = v;
+                maxS = v;
+            } else {
+                for (let j = s0; j < s1; j++) {
+                    const v = getSampleAt(j);
+                    if (v < minS) minS = v;
+                    if (v > maxS) maxS = v;
+                }
+            }
+            const x = px + 0.5;
+            const yTop = centerY - (maxS * vScale * halfAmpHeight);
+            const yBottom = centerY - (minS * vScale * halfAmpHeight);
+            ctx.moveTo(x, yTop);
+            ctx.lineTo(x, yBottom);
+        }
+        ctx.stroke();
+    }
+    ctx.restore();
+
+    // センターライン
+    ctx.setLineDash([5, 5]);
+    ctx.strokeStyle = '#444';
+    ctx.lineWidth = 1 * dpr;
+    ctx.beginPath();
+    ctx.moveTo(0, centerY);
+    ctx.lineTo(canvas.width, centerY);
+    ctx.stroke();
+    ctx.setLineDash([]);
+}
+
+modeBtn.onclick = () => {
+    clearLongPress();
+    isOscilloscope = !isOscilloscope;
+    document.getElementById('spectrumSliderBox').style.display = isOscilloscope ? "none" : "flex";
+    document.getElementById('oscilloSliderBox').style.display = isOscilloscope ? "flex" : "none";
+    modeLabel.innerText = isOscilloscope ? "波形表示 (Time Domain)" : "周波数表示 (FFT)";
+    modeLabel.style.borderColor = isOscilloscope ? "#ff00ff" : "#00ffcc";
+    if (isPaused && audioCtx && analyser) {
+        renderOnce();
+    }
+};
+
+toggleBtn.onclick = async () => {
+    if (!audioCtx || !mediaStream) {
+        await init();
+        toggleBtn.innerText = "一時停止";
+        toggleBtn.classList.add('active');
+    } else if (!isPaused) {
+        stopLoop();
+        if (audioCtx.state === 'running') {
+            await audioCtx.suspend();
+        }
+        toggleBtn.innerText = "測定再開";
+        toggleBtn.classList.remove('active');
+    } else {
+        if (audioCtx.state === 'suspended') {
+            await audioCtx.resume();
+        }
+        await flushStaleAnalyserData();
+        startLoop();
+        toggleBtn.innerText = "一時停止";
+        toggleBtn.classList.add('active');
+    }
+};
+</script>
+</body>
+</html>
