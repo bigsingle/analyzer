@@ -104,11 +104,12 @@ const OSCILLO_DEFAULT_VSCALE = 10.0;
 const MIN_VSCALE = 0.1;
 const MAX_VSCALE = 100.0;
 
-let audioCtx, analyser, mediaStream, dataArray, floatTimeDataArray, byteTimeDataArray, animationId = null;
+let audioCtx, analyser, sourceNode, mediaStream, dataArray, floatTimeDataArray, byteTimeDataArray, animationId = null;
 let minFreq = 0, spanFreq = 500, timeMs = 20, vScale = SPECTRUM_DEFAULT_VSCALE;
 let timeOffsetSamples = 0; 
 let isOscilloscope = false;
 let isPaused = false;
+let isToggling = false;
 
 // 長押し周波数カーソル用状態
 let longPressTimer = null;
@@ -138,7 +139,7 @@ function isInsideVisualizer(target) {
 
 function clearVisualizerSelection() {
     const sel = window.getSelection ? window.getSelection() : null;
-    if (!sel || sel.rangeCount > 0) return;
+    if (!sel || sel.rangeCount === 0) return;
     const anchorNode = sel.anchorNode;
     const focusNode = sel.focusNode;
     const anchorEl = anchorNode ? (anchorNode.nodeType === 1 ? anchorNode : anchorNode.parentElement) : null;
@@ -360,33 +361,105 @@ async function flushStaleAnalyserData() {
     analyser.smoothingTimeConstant = prevSmoothing;
 }
 
-async function init() {
-    const AudioContextClass = window.AudioContext || window.webkitAudioContext;
-    if (!audioCtx || audioCtx.state === 'closed') {
-        audioCtx = new AudioContextClass();
+function setStreamTracksEnabled(enabled) {
+    if (!mediaStream) return;
+    mediaStream.getAudioTracks().forEach(track => {
+        if (track.readyState === 'live') {
+            track.enabled = enabled;
+        }
+    });
+}
+
+function hasDeadStreamTracks() {
+    if (!mediaStream) return true;
+    const tracks = mediaStream.getAudioTracks();
+    if (tracks.length === 0) return true;
+    return tracks.some(track => track.readyState === 'ended');
+}
+
+async function teardownAudio() {
+    stopLoop();
+    try {
+        if (sourceNode) sourceNode.disconnect();
+    } catch (_) {}
+    sourceNode = null;
+    analyser = null;
+    if (mediaStream) {
+        mediaStream.getTracks().forEach(track => track.stop());
     }
+    mediaStream = null;
+    if (audioCtx && audioCtx.state !== 'closed') {
+        try {
+            await audioCtx.close();
+        } catch (_) {}
+    }
+    audioCtx = null;
+}
+
+async function init() {
+    await teardownAudio();
+    const AudioContextClass = window.AudioContext || window.webkitAudioContext;
+    audioCtx = new AudioContextClass();
     if (audioCtx.state === 'suspended') {
         await audioCtx.resume();
     }
-    if (!mediaStream) {
-        mediaStream = await navigator.mediaDevices.getUserMedia({
-            audio: {
-                echoCancellation: false,
-                noiseSuppression: false,
-                autoGainControl: false
-            }
-        });
-        const source = audioCtx.createMediaStreamSource(mediaStream);
-        analyser = audioCtx.createAnalyser();
-        analyser.fftSize = 32768;
-        analyser.smoothingTimeConstant = DEFAULT_SMOOTHING;
-        source.connect(analyser);
-        dataArray = new Uint8Array(analyser.frequencyBinCount);
-        floatTimeDataArray = new Float32Array(analyser.fftSize);
-        byteTimeDataArray = new Uint8Array(analyser.fftSize);
+    mediaStream = await navigator.mediaDevices.getUserMedia({
+        audio: {
+            echoCancellation: false,
+            noiseSuppression: false,
+            autoGainControl: false
+        }
+    });
+    sourceNode = audioCtx.createMediaStreamSource(mediaStream);
+    analyser = audioCtx.createAnalyser();
+    analyser.fftSize = 32768;
+    analyser.smoothingTimeConstant = DEFAULT_SMOOTHING;
+    sourceNode.connect(analyser);
+    dataArray = new Uint8Array(analyser.frequencyBinCount);
+    floatTimeDataArray = new Float32Array(analyser.fftSize);
+    byteTimeDataArray = new Uint8Array(analyser.fftSize);
+    await flushStaleAnalyserData();
+    startLoop();
+}
+
+function isAnalyserStalled() {
+    if (!analyser || !dataArray || !floatTimeDataArray) return true;
+    if (audioCtx.state !== 'running') return true;
+    analyser.getByteFrequencyData(dataArray);
+    analyser.getFloatTimeDomainData(floatTimeDataArray);
+    let freqNonZero = 0;
+    for (let i = 0; i < dataArray.length; i += 16) {
+        if (dataArray[i] > 0) { freqNonZero++; break; }
+    }
+    let timeNonZero = 0;
+    for (let i = 0; i < floatTimeDataArray.length; i += 64) {
+        if (Math.abs(floatTimeDataArray[i]) > 1e-6) { timeNonZero++; break; }
+    }
+    return freqNonZero === 0 && timeNonZero === 0;
+}
+
+async function resumeAudioSafely() {
+    if (!audioCtx || !mediaStream || hasDeadStreamTracks()) {
+        await init();
+        return;
+    }
+    setStreamTracksEnabled(true);
+    if (audioCtx.state === 'suspended' || audioCtx.state === 'interrupted') {
+        try {
+            await audioCtx.resume();
+        } catch (_) {
+            await init();
+            return;
+        }
     }
     await flushStaleAnalyserData();
     startLoop();
+
+    // iOS Safari で resume() 後にストリームが復帰しない場合のフォールバック
+    await new Promise(resolve => setTimeout(resolve, 350));
+    if (!isPaused && isAnalyserStalled()) {
+        await init();
+    }
 }
 
 function draw() {
@@ -594,25 +667,26 @@ modeBtn.onclick = () => {
 };
 
 toggleBtn.onclick = async () => {
-    if (!audioCtx || !mediaStream) {
-        await init();
-        toggleBtn.innerText = "一時停止";
-        toggleBtn.classList.add('active');
-    } else if (!isPaused) {
-        stopLoop();
-        if (audioCtx.state === 'running') {
-            await audioCtx.suspend();
+    if (isToggling) return;
+    isToggling = true;
+    try {
+        if (!audioCtx || !mediaStream) {
+            await init();
+            toggleBtn.innerText = "一時停止";
+            toggleBtn.classList.add('active');
+        } else if (!isPaused) {
+            stopLoop();
+            setStreamTracksEnabled(false);
+            toggleBtn.innerText = "測定再開";
+            toggleBtn.classList.remove('active');
+        } else {
+            isPaused = false;
+            await resumeAudioSafely();
+            toggleBtn.innerText = "一時停止";
+            toggleBtn.classList.add('active');
         }
-        toggleBtn.innerText = "測定再開";
-        toggleBtn.classList.remove('active');
-    } else {
-        if (audioCtx.state === 'suspended') {
-            await audioCtx.resume();
-        }
-        await flushStaleAnalyserData();
-        startLoop();
-        toggleBtn.innerText = "一時停止";
-        toggleBtn.classList.add('active');
+    } finally {
+        isToggling = false;
     }
 };
 </script>
